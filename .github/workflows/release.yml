@@ -53,3 +53,36 @@ jobs:
         uses: actions/upload-pages-artifact@v4
         with:
           path: dist/
+
+  release-decision:
+    name: Release decision
+    needs: test-and-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # read the run history to find the last published commit
+    outputs:
+      decision: ${{ steps.gate.outputs.decision }}
+      decided_by: ${{ steps.gate.outputs.decided_by }}
+      reason: ${{ steps.gate.outputs.reason }}
+      baseline: ${{ steps.gate.outputs.baseline }}
+      candidate: ${{ steps.gate.outputs.candidate }}
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Reports the decision only. Nothing is published yet.
+      - name: Decide
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m ci.release_gate --candidate "$GITHUB_SHA" --workflow release.yml
