@@ -31,7 +31,7 @@ AI_REVIEWABLE = frozenset({
     "frontend/style.css",
     "frontend/app.js",
 })
-PUBLISH_JOB = "Publish to GitHub Pages"
+PUBLISH_JOB = "Publish catalog"
 MAX_PAGES = 10
 
 

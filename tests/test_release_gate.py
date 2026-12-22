@@ -100,9 +100,9 @@ class BaselineFromHistory(unittest.TestCase):
         ]
         jobs = {
             3: [{"name": "Test and build", "conclusion": "success"},
-                {"name": "Publish to GitHub Pages", "conclusion": "skipped"}],
+                {"name": "Publish catalog", "conclusion": "skipped"}],
             1: [{"name": "Test and build", "conclusion": "success"},
-                {"name": "Publish to GitHub Pages", "conclusion": "success"}],
+                {"name": "Publish catalog", "conclusion": "success"}],
         }
         self.assertEqual(find_baseline(runs, lambda run_id: jobs.get(run_id, [])), "a")
 

@@ -47,7 +47,7 @@ jobs:
             test -s "$file" || { echo "::error::Missing build output: $file"; exit 1; }
           done
 
-      # Saves dist/ as the github-pages artifact. Deployment stays disabled for now.
+      # Saves dist/ as the github-pages artifact that Publish catalog deploys.
       - name: Upload the Pages artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v4
@@ -82,6 +82,7 @@ jobs:
 
       # Stops the run unless GitHub confirms review-required has required reviewers.
       - name: Verify the reviewer rule
+        id: verify
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -m ci.environment_check --environment review-required
@@ -110,12 +111,79 @@ jobs:
           python3 -m ci.ai_review --baseline "$BASELINE" --candidate "$GITHUB_SHA"
           --out "$RUNNER_TEMP/ai-review.json"
 
-      # Reports the decision only. Nothing is published yet.
+      # The only source of the decision Publish catalog acts on.
       - name: Decide
         id: decision
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
           python3 -m ci.release_gate --candidate "$GITHUB_SHA" --workflow release.yml
           --ai-reply "$RUNNER_TEMP/ai-review.json"
+
+  publish:
+    name: Publish catalog
+    needs: [test-and-build, release-decision]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.test-and-build.result == 'success'
+      && needs.release-decision.result == 'success'
+      && (needs.release-decision.outputs.decision == 'release'
+          || needs.release-decision.outputs.decision == 'review')
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      actions: read   # reviewer rule check
+      contents: read  # head-of-main check
+    # Only two fixed names. The decision comes from code; model text never reaches here.
+    environment:
+      name: ${{ needs.release-decision.outputs.decision == 'release' && 'github-pages' || 'review-required' }}
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: publish-catalog
+      cancel-in-progress: false
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Verify the reviewer rule
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m ci.environment_check --environment review-required
+
+      # Runs after any approval wait: stop if a newer commit replaced this one.
+      - name: Confirm the candidate is still the head of main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DECISION: ${{ needs.release-decision.outputs.decision }}
+          ENVIRONMENT: ${{ needs.release-decision.outputs.decision == 'release' && 'github-pages' || 'review-required' }}
+        run: >-
+          python3 -m ci.publish_guard --candidate "$GITHUB_SHA"
+          --decision "$DECISION" --environment "$ENVIRONMENT"
+
+      - name: Deploy the tested artifact
+        id: deploy
+        uses: actions/deploy-pages@v4
+
+      - name: Record the site URL
+        env:
+          PAGE_URL: ${{ steps.deploy.outputs.page_url }}
+          DECISION: ${{ needs.release-decision.outputs.decision }}
+          DECIDED_BY: ${{ needs.release-decision.outputs.decided_by }}
+        run: |
+          {
+            echo "## Published"
+            echo ""
+            echo "- Site: $PAGE_URL"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Decision: $DECISION (decided by $DECIDED_BY)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Published $GITHUB_SHA to $PAGE_URL"
