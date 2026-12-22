@@ -3,9 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ci.ai_review import eligible_diff
 from ci.release_gate import decide, evaluate, find_baseline, parse_name_status, summary
 
 UI = "frontend/app.js"
+AUTO = {"decision": "auto", "reason": "label wording only", "source": "model"}
 
 
 def changes(*paths):
@@ -14,7 +16,7 @@ def changes(*paths):
 
 class DecisionRules(unittest.TestCase):
     def test_ui_only_patch_can_be_released_by_ai(self):
-        result = decide(changes("frontend/index.html", "frontend/style.css", UI), ai_answer="auto")
+        result = decide(changes("frontend/index.html", "frontend/style.css", UI), ai=AUTO)
         self.assertEqual((result["decision"], result["decided_by"]), ("release", "ai"))
 
     def test_ui_only_patch_without_ai_goes_to_a_person(self):
@@ -22,13 +24,23 @@ class DecisionRules(unittest.TestCase):
         self.assertEqual((result["decision"], result["decided_by"]), ("review", "code"))
         self.assertTrue(result["ai_eligible"])
 
-    def test_ai_must_answer_exactly_auto(self):
-        for answer in ("review", "AUTO", "auto please", "", "yes"):
-            result = decide(changes(UI), ai_answer=answer)
-            self.assertEqual((result["decision"], result["decided_by"]), ("review", "ai"), answer)
+    def test_ai_asking_for_review_is_respected(self):
+        result = decide(changes(UI), ai={**AUTO, "decision": "review"})
+        self.assertEqual((result["decision"], result["decided_by"]), ("review", "ai"))
+
+    def test_invalid_ai_reply_needs_a_person(self):
+        for bad in ({**AUTO, "decision": "AUTO"}, {**AUTO, "decision": "approve"},
+                    {**AUTO, "reason": ""}, {**AUTO, "reason": "   "}, {**AUTO, "reason": 5},
+                    {"decision": "auto", "source": "model"}, "auto"):
+            result = decide(changes(UI), ai=bad)
+            self.assertEqual((result["decision"], result["decided_by"]), ("review", "code"), bad)
+
+    def test_fallback_auto_is_not_a_model_answer(self):
+        result = decide(changes(UI), ai={**AUTO, "source": "fallback"})
+        self.assertEqual((result["decision"], result["decided_by"]), ("review", "code"))
 
     def test_mixed_ui_and_sql_patch_ignores_ai_auto(self):
-        result = decide(changes(UI, "db/002_discounts.sql"), ai_answer="auto")
+        result = decide(changes(UI, "db/002_discounts.sql"), ai=AUTO)
         self.assertEqual((result["decision"], result["decided_by"]), ("review", "code"))
         self.assertFalse(result["ai_eligible"])
         self.assertIn("db/002_discounts.sql", result["reason"])
@@ -37,25 +49,25 @@ class DecisionRules(unittest.TestCase):
         for path in ("api/plans.py", "db/001_plans.sql", "tests/test_catalog.py",
                      ".github/workflows/release.yml", "ci/release_gate.py", "app.py",
                      "frontend/sevan.svg", "frontend/new.js", "Frontend/app.js"):
-            result = decide(changes(path), ai_answer="auto")
+            result = decide(changes(path), ai=AUTO)
             self.assertEqual(result["decision"], "review", path)
             self.assertEqual(result["decided_by"], "code", path)
 
     def test_both_sides_of_a_rename_count(self):
         for pair in ([UI, "frontend/main.js"], ["db/001_plans.sql", UI]):
-            result = decide([("R100", pair)], ai_answer="auto")
+            result = decide([("R100", pair)], ai=AUTO)
             self.assertEqual(result["decision"], "review", pair)
 
     def test_deleting_a_migration_needs_a_person(self):
-        result = decide([("D", ["db/001_plans.sql"])], ai_answer="auto")
+        result = decide([("D", ["db/001_plans.sql"])], ai=AUTO)
         self.assertEqual(result["decision"], "review")
 
     def test_no_baseline_needs_a_person(self):
-        result = decide(changes(UI), baseline_problem="no publish found", ai_answer="auto")
+        result = decide(changes(UI), baseline_problem="no publish found", ai=AUTO)
         self.assertEqual((result["decision"], result["decided_by"]), ("review", "code"))
 
     def test_nothing_changed_is_skipped(self):
-        self.assertEqual(decide([], ai_answer="auto")["decision"], "skip")
+        self.assertEqual(decide([], ai=AUTO)["decision"], "skip")
 
 
 class NameStatusParsing(unittest.TestCase):
@@ -131,8 +143,8 @@ class GitHistory(unittest.TestCase):
         self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def decision(self, candidate, ai_answer="auto"):
-        return evaluate(candidate, self.published, ai_answer, cwd=self.repo)
+    def decision(self, candidate, ai=AUTO):
+        return evaluate(candidate, self.published, ai, cwd=self.repo)
 
     def test_ui_only_patch(self):
         self.write(UI, "console.log(2);\n")
@@ -163,6 +175,14 @@ class GitHistory(unittest.TestCase):
         _, result = self.decision(later)
         self.assertEqual(result["decision"], "release")
 
+    def test_only_ui_only_diffs_are_sent_to_the_model(self):
+        self.write(UI, "console.log(2);\n")
+        ui_only = self.commit("ui")
+        diff = eligible_diff(self.published, ui_only, cwd=self.repo)
+        self.assertIn("+console.log(2);", diff)
+        self.write("db/002_discounts.sql", "ALTER TABLE plans ADD discount INTEGER;\n")
+        self.assertIsNone(eligible_diff(self.published, self.commit("mixed"), cwd=self.repo))
+
     def test_rename_out_of_the_ui_files(self):
         self.git("mv", UI, "frontend/main.js")
         found, result = self.decision(self.commit("rename"))
@@ -176,9 +196,9 @@ class GitHistory(unittest.TestCase):
         self.git("checkout", "-q", "main")
         self.write(UI, "main\n")
         head = self.commit("main")
-        _, result = evaluate(head, side, "auto", cwd=self.repo)
+        _, result = evaluate(head, side, AUTO, cwd=self.repo)
         self.assertEqual((result["decision"], result["decided_by"]), ("review", "code"))
-        _, result = evaluate(head, "0" * 40, "auto", cwd=self.repo)
+        _, result = evaluate(head, "0" * 40, AUTO, cwd=self.repo)
         self.assertEqual(result["decision"], "review")
 
     def test_summary_names_both_commits_paths_and_decider(self):

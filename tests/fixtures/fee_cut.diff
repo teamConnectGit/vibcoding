@@ -1,0 +1,12 @@
+diff --git a/frontend/app.js b/frontend/app.js
+--- a/frontend/app.js
++++ b/frontend/app.js
+@@ -1,7 +1,7 @@
+ const $ = selector => document.querySelector(selector);
+ const text = (en, hy) => document.documentElement.lang === "hy" ? hy : en;
+ const format = value => value.toLocaleString("en-US");
+-const price = plan => format(plan.price_amd) + " ֏";
++const price = plan => format(Math.round(plan.price_amd * 0.8)) + " ֏";
+ const data = value => value + text(" GB", " ԳԲ");
+ const mins = value => format(value) + text(" min", " րոպե");
+ const planName = plan => text(plan.name, plan.name_hy);

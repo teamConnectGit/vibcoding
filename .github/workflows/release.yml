@@ -63,11 +63,11 @@ jobs:
       contents: read
       actions: read # read the run history to find the last published commit
     outputs:
-      decision: ${{ steps.gate.outputs.decision }}
-      decided_by: ${{ steps.gate.outputs.decided_by }}
-      reason: ${{ steps.gate.outputs.reason }}
-      baseline: ${{ steps.gate.outputs.baseline }}
-      candidate: ${{ steps.gate.outputs.candidate }}
+      decision: ${{ steps.decision.outputs.decision }}
+      decided_by: ${{ steps.decision.outputs.decided_by }}
+      reason: ${{ steps.decision.outputs.reason }}
+      baseline: ${{ steps.decision.outputs.baseline }}
+      candidate: ${{ steps.decision.outputs.candidate }}
     steps:
       - name: Check out the full history
         uses: actions/checkout@v5
@@ -80,9 +80,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Reports the decision only. Nothing is published yet.
-      - name: Decide
+      - name: Check AI eligibility
         id: gate
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m ci.release_gate --candidate "$GITHUB_SHA" --workflow release.yml
+        run: python3 -m ci.release_gate --candidate "$GITHUB_SHA" --workflow release.yml --no-summary
+
+      - name: Install Claude Code
+        if: steps.gate.outputs.ai_eligible == 'true'
+        continue-on-error: true
+        run: npm install --global @anthropic-ai/claude-code@2.1.355
+
+      # The only step that can read the API key. It sends only the UI diff and
+      # writes "review" on any failure, including a missing key.
+      - name: AI review
+        if: steps.gate.outputs.ai_eligible == 'true'
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASELINE: ${{ steps.gate.outputs.baseline }}
+        run: >-
+          python3 -m ci.ai_review --baseline "$BASELINE" --candidate "$GITHUB_SHA"
+          --out "$RUNNER_TEMP/ai-review.json"
+
+      # Reports the decision only. Nothing is published yet.
+      - name: Decide
+        id: decision
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m ci.release_gate --candidate "$GITHUB_SHA" --workflow release.yml
+          --ai-reply "$RUNNER_TEMP/ai-review.json"

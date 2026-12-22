@@ -10,11 +10,12 @@ The rules are enforced here, in code:
 * AI review is allowed only when every changed path is one of AI_REVIEWABLE.
   Both sides of renames and copies count, and so do deletions. Any other path
   (api/, db/, tests/, ci/, the workflow itself, ...) requires a person.
-* An AI answer can release only a change the code already handed to the AI.
-  Anything other than an exact "auto" answer means a person reviews.
+* An AI answer can release only a change the code already handed to the AI,
+  and only a valid model reply of exactly "auto" for this same comparison.
+  A missing key, timeout or invalid reply means a person reviews.
 
-Usage in CI:  python3 -m ci.release_gate --workflow release.yml
-Local dry run: python3 -m ci.release_gate --candidate HEAD --ai-answer auto
+Usage in CI:  python3 -m ci.release_gate --workflow release.yml [--ai-reply FILE]
+Local dry run: python3 -m ci.release_gate --candidate HEAD
 (without GITHUB_TOKEN no baseline can be found, so the answer is "review").
 """
 import argparse
@@ -124,9 +125,22 @@ def _result(decision, decided_by, ai_eligible, reason):
             "ai_eligible": ai_eligible, "reason": reason}
 
 
-def decide(changes, baseline_problem=None, ai_answer=None):
-    """Combine the code rules with an optional AI answer into one decision.
+def validate_reply(reply):
+    """Accept exactly {"decision": "auto"|"review", "reason": non-empty string}."""
+    if not isinstance(reply, dict) or set(reply) != {"decision", "reason"}:
+        raise ValueError("reply must be an object with exactly 'decision' and 'reason'")
+    if reply["decision"] not in ("auto", "review"):
+        raise ValueError("decision must be 'auto' or 'review'")
+    if not isinstance(reply["reason"], str) or not reply["reason"].strip():
+        raise ValueError("reason must be a non-empty string")
+    return {"decision": reply["decision"], "reason": reply["reason"].strip()}
 
+
+def decide(changes, baseline_problem=None, ai=None):
+    """Combine the code rules with an optional AI review into one decision.
+
+    `ai` is None (no AI review ran) or {"decision", "reason", "source"}, where
+    source is "model" for a real model reply and anything else for a fallback.
     decision: "release", "review" (a person must approve) or "skip" (nothing new).
     decided_by: "code" or "ai".
     """
@@ -141,15 +155,25 @@ def decide(changes, baseline_problem=None, ai_answer=None):
         return _result("review", "code", False,
                        f"{len(outside)} changed path(s) outside the UI files, e.g. {outside[0]}. "
                        "A person must review.")
-    if ai_answer is None:
+    if ai is None:
         return _result("review", "code", True,
-                       "UI-only change: AI review is allowed but not enabled yet. A person must review.")
-    if ai_answer.strip() == "auto":
-        return _result("release", "ai", True, "UI-only change approved by AI review.")
-    return _result("review", "ai", True, "UI-only change: AI review did not approve it. A person must review.")
+                       "UI-only change, but no AI review ran. A person must review.")
+    if not isinstance(ai, dict) or ai.get("source") != "model":
+        note = ai.get("reason") if isinstance(ai, dict) else None
+        return _result("review", "code", True,
+                       f"UI-only change, but AI review was unavailable ({_clean(str(note or 'no reply'))}). "
+                       "A person must review.")
+    try:
+        reply = validate_reply({"decision": ai.get("decision"), "reason": ai.get("reason")})
+    except ValueError as error:
+        return _result("review", "code", True,
+                       f"UI-only change, but the AI reply was invalid ({error}). A person must review.")
+    if reply["decision"] == "auto":
+        return _result("release", "ai", True, f"UI-only change approved by AI review: {reply['reason']}")
+    return _result("review", "ai", True, f"AI review asked for a person: {reply['reason']}")
 
 
-def evaluate(candidate, baseline, ai_answer=None, cwd=None):
+def evaluate(candidate, baseline, ai=None, cwd=None):
     if baseline is None:
         problem = "no successful publish found in the workflow history"
     elif not is_ancestor(baseline, candidate, cwd):
@@ -157,7 +181,23 @@ def evaluate(candidate, baseline, ai_answer=None, cwd=None):
     else:
         problem = None
     changes = [] if problem else changed_paths(baseline, candidate, cwd)
-    return changes, decide(changes, problem, ai_answer)
+    return changes, decide(changes, problem, ai)
+
+
+def load_ai_reply(path, baseline, candidate):
+    """Read the AI review step's file. It must cover this exact comparison."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {"source": "fallback", "reason": "the AI review step left no reply"}
+    except (OSError, ValueError):
+        return {"source": "fallback", "reason": "the AI review file is unreadable"}
+    if not isinstance(data, dict):
+        return {"source": "fallback", "reason": "the AI review file is malformed"}
+    if data.get("baseline") != baseline or data.get("candidate") != candidate:
+        return {"source": "fallback", "reason": "the AI reviewed a different comparison"}
+    return {key: data.get(key) for key in ("decision", "reason", "source")}
 
 
 # --- reporting -------------------------------------------------------------
@@ -203,7 +243,9 @@ def main(argv=None):
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--workflow", default="release.yml")
     parser.add_argument("--publish-job", default=PUBLISH_JOB)
-    parser.add_argument("--ai-answer", help="simulated AI answer, for local dry runs")
+    parser.add_argument("--ai-reply", help="JSON file written by the AI review step")
+    parser.add_argument("--no-summary", action="store_true",
+                        help="set step outputs only (for the eligibility check)")
     args = parser.parse_args(argv)
 
     candidate = _git(["rev-parse", "--verify", args.candidate + "^{commit}"]).stdout.decode().strip()
@@ -219,10 +261,12 @@ def main(argv=None):
         except (urllib.error.URLError, OSError, ValueError) as error:
             print(f"::warning::Could not read the workflow history: {error}", file=sys.stderr)
 
-    changes, result = evaluate(candidate, baseline, args.ai_answer)
+    ai = load_ai_reply(args.ai_reply, baseline, candidate) if args.ai_reply else None
+    changes, result = evaluate(candidate, baseline, ai)
     report = summary(candidate, baseline, changes, result)
     print(report)
-    _append(os.environ.get("GITHUB_STEP_SUMMARY"), report)
+    if not args.no_summary:
+        _append(os.environ.get("GITHUB_STEP_SUMMARY"), report)
     outputs = {**result, "ai_eligible": str(result["ai_eligible"]).lower(),
                "baseline": baseline or "", "candidate": candidate}
     _append(os.environ.get("GITHUB_OUTPUT"),
