@@ -15,6 +15,6 @@ def get_plans():
             SELECT id, name, name_hy, price_amd, data_gb, minutes, roaming_gb
             FROM plans ORDER BY price_amd, id
         """)
-        return {"plans": [dict(row) for row in rows]}
+        return {"currency": "AMD", "plans": [dict(row) for row in rows]}
     finally:
         db.close()
