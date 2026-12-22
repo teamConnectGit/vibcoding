@@ -80,6 +80,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Stops the run unless GitHub confirms review-required has required reviewers.
+      - name: Verify the reviewer rule
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m ci.environment_check --environment review-required
+
       - name: Check AI eligibility
         id: gate
         env:
